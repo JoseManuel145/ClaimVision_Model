@@ -1,237 +1,230 @@
 #!/usr/bin/env python3
 """
-Pipeline completo: Autoencoder + Clustering para Claim Vision Dataset
-Ejecuta Fase 0 a Fase 3e del plan.
+Pipeline Supervisado: Clasificación de daños en vehículos (Claim Vision Dataset)
+Entrena Random Forest y SVM sobre features extraídos (Color Histogram, HOG, LBP).
 """
 
-import sys
+import sys, os, time, json, pickle
 from pathlib import Path
+
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.config import Config
-from src.utils import set_seed, get_device
-from src.data import build_dataloaders, build_full_loader
-from src.model import Autoencoder
-from src.train import train_autoencoder
-from src.evaluate import (
-    compute_reconstruction_metrics,
-    plot_reconstructions,
-    plot_loss_curves,
-)
-from src.features import extract_latent_vectors
-from src.clustering import (
-    evaluate_k_range,
-    train_kmeans,
-    evaluate_clustering,
-    build_contingency_matrix,
-    analyze_cluster_representatives,
-)
-from src.visualization import (
-    plot_k_metrics,
-    plot_latent_space_pca,
-    plot_latent_space_tsne,
-    plot_latent_space_umap,
-    plot_latent_space_3d,
-    plot_cluster_size_distribution,
-    plot_contingency_heatmap,
-    plot_eda_advanced_summary,
-)
-
-import torch
 import numpy as np
 import pandas as pd
-import json
-import pickle
-import matplotlib
-matplotlib.use("Agg")
+from PIL import Image
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from skimage.feature import hog, local_binary_pattern
+from skimage.color import rgb2gray
+
+from src.config import Config
+from src.utils import set_seed
+from src.clustering import (
+    train_classifier,
+    evaluate_classifier,
+    get_feature_importance,
+    build_confusion_matrix,
+    classification_report_df,
+    split_data,
+)
+
+LABEL_NAMES = {
+    1: "Crack", 2: "Scratch", 3: "Flat tire",
+    4: "Dent", 5: "Glass shatter", 6: "Lamp broken",
+}
+
+IMG_SIZE = 64
+
+
+def load_images(img_dir, img_size=IMG_SIZE, max_images=None):
+    files = sorted(os.listdir(img_dir), key=lambda x: int(x.split(".")[0]))
+    if max_images and max_images < len(files):
+        files = files[:max_images]
+    images = []
+    for fname in files:
+        with Image.open(img_dir / fname) as img:
+            img = img.resize((img_size, img_size), Image.LANCZOS)
+            images.append(np.array(img))
+    return np.array(images)
+
+
+def extract_features(img):
+    hist_r = np.histogram(img[:, :, 0], bins=32, range=(0, 256))[0]
+    hist_g = np.histogram(img[:, :, 1], bins=32, range=(0, 256))[0]
+    hist_b = np.histogram(img[:, :, 2], bins=32, range=(0, 256))[0]
+    color_feats = np.concatenate([hist_r, hist_g, hist_b])
+
+    gray = rgb2gray(img)
+    hog_feats = hog(gray, pixels_per_cell=(8, 8), cells_per_block=(2, 2),
+                    feature_vector=True, channel_axis=None)
+
+    lbp = local_binary_pattern(gray, P=24, R=3, method="uniform")
+    lbp_hist, _ = np.histogram(lbp.ravel(), bins=np.arange(0, 27), range=(0, 26))
+    lbp_hist = lbp_hist.astype(float)
+
+    return np.concatenate([color_feats, hog_feats, lbp_hist])
 
 
 def main():
     cfg = Config()
     set_seed(cfg.seed)
-    device = get_device()
-    print(f"Device: {device}")
-    print(f"Seed: {cfg.seed}")
-    print(f"Config: latent_dim={cfg.autoencoder['latent_dim']}, "
-          f"batch_size={cfg.data['batch_size']}, "
-          f"epochs={cfg.autoencoder['epochs']}")
 
     models_dir = Path(cfg.models_dir)
     figures_dir = Path(cfg.figures_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
 
-    # =========================================================================
-    # Fase 1: Data Loaders
-    # =========================================================================
-    print("\n===== FASE 1: PREPROCESAMIENTO =====")
-    train_loader, val_loader = build_dataloaders(cfg)
-    print(f"Train: {len(train_loader.dataset)} images ({len(train_loader)} batches)")
-    print(f"Val:   {len(val_loader.dataset)} images ({len(val_loader)} batches)")
+    csv_path = Path(cfg.data["csv_path"])
+    img_dir = Path(cfg.data["images_dir"])
 
-    for images, labels, fnames in train_loader:
-        print(f"Sample batch: shape={images.shape}, range=[{images.min():.3f}, {images.max():.3f}]")
-        break
+    print("=" * 60)
+    print("PIPELINE SUPERVISADO — CLAIM VISION DATASET")
+    print("=" * 60)
 
     # =========================================================================
-    # Fase 2a: Autoencoder Training
+    # Fase 1: Carga de datos
     # =========================================================================
-    print("\n===== FASE 2: AUTOENCODER =====")
-    enc_channels = cfg.autoencoder.get("enc_channels", (32, 64, 128, 256))
-    model = Autoencoder(
-        latent_dim=cfg.autoencoder["latent_dim"],
-        channels=tuple(enc_channels),
-        img_size=cfg.data["img_size"],
+    print("\n===== FASE 1: CARGA DE DATOS =====")
+    df = pd.read_csv(csv_path)
+    y_true = df["label"].values
+    print(f"Registros: {len(df)}")
+    print(f"Distribución de clases:")
+    for label_id in sorted(LABEL_NAMES):
+        count = (y_true == label_id).sum()
+        print(f"  {LABEL_NAMES[label_id]:20s} {count:5d} ({count / len(y_true) * 100:5.1f}%)")
+
+    # =========================================================================
+    # Fase 2: Carga y redimensionamiento de imágenes
+    # =========================================================================
+    print(f"\n===== FASE 2: CARGA DE IMÁGENES =====")
+    t0 = time.time()
+    X_raw = load_images(img_dir, IMG_SIZE)
+    t1 = time.time()
+    print(f"Forma: {X_raw.shape}")
+    print(f"Tiempo: {round(t1 - t0, 1)} s")
+
+    # =========================================================================
+    # Fase 3: Extracción de features
+    # =========================================================================
+    print(f"\n===== FASE 3: EXTRACCIÓN DE FEATURES =====")
+    t0 = time.time()
+    features_list = []
+    for i in range(len(X_raw)):
+        feats = extract_features(X_raw[i])
+        features_list.append(feats)
+        if (i + 1) % 1000 == 0:
+            print(f"  {i + 1}/{len(X_raw)} procesadas...")
+
+    X_feats = np.array(features_list)
+    t1 = time.time()
+    print(f"Features extraidos: {X_feats.shape}")
+    print(f"Tiempo: {round(t1 - t0, 1)} s")
+
+    # =========================================================================
+    # Fase 4: Preprocesamiento (Scaler + PCA)
+    # =========================================================================
+    print(f"\n===== FASE 4: PREPROCESAMIENTO =====")
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X_feats)
+
+    pca = PCA(n_components=0.95, random_state=cfg.seed)
+    X_pca = pca.fit_transform(X_scaled)
+    print(f"Features originales: {X_feats.shape[1]}")
+    print(f"Componentes PCA (95% varianza): {pca.n_components_}")
+    print(f"Forma final: {X_pca.shape}")
+
+    # Guardar scaler y PCA
+    with open(models_dir / "scaler.pkl", "wb") as f:
+        pickle.dump(scaler, f)
+    with open(models_dir / "pca.pkl", "wb") as f:
+        pickle.dump(pca, f)
+    print("Scaler y PCA guardados.")
+
+    # =========================================================================
+    # Fase 5: Split train/test
+    # =========================================================================
+    print(f"\n===== FASE 5: SPLIT TRAIN/TEST =====")
+    X_train, X_test, y_train, y_test = split_data(
+        X_pca, y_true, val_split=cfg.classification["test_size"], seed=cfg.seed
     )
-    total_params = sum(p.numel() for p in model.parameters())
-    print(f"Model params: {total_params:,}")
-
-    history = train_autoencoder(model, train_loader, val_loader, cfg, device)
-
-    # Load best weights
-    model.load_state_dict(torch.load(models_dir / "autoencoder_best.pth", weights_only=True))
-    print("Best weights loaded.")
+    print(f"Train: {X_train.shape[0]} muestras")
+    print(f"Test:  {X_test.shape[0]} muestras")
 
     # =========================================================================
-    # Fase 2b: Evaluation
+    # Fase 6: Entrenamiento
     # =========================================================================
-    print("\n===== FASE 2b: EVALUACIÓN =====")
-    metrics = compute_reconstruction_metrics(model, val_loader, device)
-    print(f"  MSE:  {metrics['mse_mean']:.6f} ± {metrics['mse_std']:.6f}")
-    print(f"  PSNR: {metrics['psnr_mean']:.2f} dB ± {metrics['psnr_std']:.2f}")
-    print(f"  SSIM: {metrics['ssim_mean']:.4f} ± {metrics['ssim_std']:.4f}")
-    with open(models_dir / "reconstruction_metrics.json", "w") as f:
-        json.dump(metrics, f, indent=2)
+    print(f"\n===== FASE 6: ENTRENAMIENTO =====")
+    print("Entrenando Random Forest...")
+    t0 = time.time()
+    rf_model = train_classifier(X_train, y_train, model_type="rf", cfg=cfg)
+    rf_time = time.time() - t0
+    print(f"RF entrenado en {rf_time:.1f}s")
 
-    plot_loss_curves(history, save_path=str(figures_dir / "loss_curves.png"))
-    plot_reconstructions(
-        model, val_loader, device, num_samples=8,
-        save_path=str(figures_dir / "reconstructions.png"),
-    )
-    print("Loss curves & reconstructions saved.")
+    print("Entrenando SVM...")
+    t0 = time.time()
+    svm_model = train_classifier(X_train, y_train, model_type="svm", cfg=cfg)
+    svm_time = time.time() - t0
+    print(f"SVM entrenado en {svm_time:.1f}s")
 
     # =========================================================================
-    # Fase 2c: Export Encoder
+    # Fase 7: Evaluación
     # =========================================================================
-    print("\n===== FASE 2c: EXPORTAR ENCODER =====")
-    torch.save(model.encoder.state_dict(), models_dir / "encoder_best.pth")
-    print("Encoder weights saved.")
+    print(f"\n===== FASE 7: EVALUACIÓN =====")
+    rf_metrics, rf_y_pred, rf_y_proba = evaluate_classifier(rf_model, X_test, y_test, LABEL_NAMES)
+    svm_metrics, svm_y_pred, svm_y_proba = evaluate_classifier(svm_model, X_test, y_test, LABEL_NAMES)
 
-    # Save encoder config for later loading
-    encoder_config = {
-        "latent_dim": model.encoder.latent_dim,
-        "channels": list(enc_channels),
-        "img_size": cfg.data["img_size"],
+    print("\n" + "=" * 60)
+    print("MÉTRICAS DE CLASIFICACIÓN")
+    print("=" * 60)
+    metrics_df = pd.DataFrame({
+        "Random Forest": rf_metrics,
+        "SVM": svm_metrics,
+    }).T.round(4)
+    print(metrics_df.to_string())
+
+    print("\n" + "=" * 60)
+    print("RANDOM FOREST — Classification Report")
+    print("=" * 60)
+    rf_report = classification_report_df(y_test, rf_y_pred, LABEL_NAMES)
+    print(rf_report.to_string())
+
+    print("\n" + "=" * 60)
+    print("SVM — Classification Report")
+    print("=" * 60)
+    svm_report = classification_report_df(y_test, svm_y_pred, LABEL_NAMES)
+    print(svm_report.to_string())
+
+    # Feature importance (RF)
+    feat_imp = get_feature_importance(rf_model, [f"feat_{i}" for i in range(X_pca.shape[1])])
+    if feat_imp is not None:
+        print("\nTop 10 features más importantes (RF):")
+        print(feat_imp.head(10).to_string(index=False))
+
+    # =========================================================================
+    # Fase 8: Exportación
+    # =========================================================================
+    print(f"\n===== FASE 8: EXPORTACIÓN =====")
+    with open(models_dir / "rf_model.pkl", "wb") as f:
+        pickle.dump(rf_model, f)
+    with open(models_dir / "svm_model.pkl", "wb") as f:
+        pickle.dump(svm_model, f)
+    print("Modelos guardados: rf_model.pkl, svm_model.pkl")
+
+    all_metrics = {
+        "random_forest": rf_metrics,
+        "svm": svm_metrics,
+        "rf_time_s": rf_time,
+        "svm_time_s": svm_time,
+        "pca_components": int(pca.n_components_),
+        "original_features": int(X_feats.shape[1]),
+        "test_size": cfg.classification["test_size"],
+        "n_samples": len(df),
     }
-    with open(models_dir / "encoder_config.json", "w") as f:
-        json.dump(encoder_config, f, indent=2)
-    print("Encoder config saved.")
-
-    # =========================================================================
-    # Fase 3a: Extract Latent Vectors
-    # =========================================================================
-    print("\n===== FASE 3a: EXTRACCIÓN VECTORES LATENTES =====")
-    full_loader = build_full_loader(cfg)
-    X, df_meta = extract_latent_vectors(model.encoder, full_loader, device)
-    print(f"Latent vectors: {X.shape}")
-    print(f"Labels distribution:\n{df_meta['label'].value_counts().sort_index()}")
-
-    np.save(models_dir / "latent_vectors.npy", X)
-    df_meta.to_csv(models_dir / "latent_metadata.csv", index=False)
-
-    # =========================================================================
-    # Fase 3b: Validate K and Train K-Means
-    # =========================================================================
-    print("\n===== FASE 3b: VALIDACIÓN K Y K-MEANS =====")
-    df_k = evaluate_k_range(
-        X,
-        k_min=cfg.clustering["k_min"],
-        k_max=cfg.clustering["k_max"],
-        n_init=cfg.clustering["n_init"],
-        seed=cfg.seed,
-    )
-    print("K evaluation:\n", df_k.to_string(index=False))
-
-    best_k = df_k.loc[df_k["silhouette"].idxmax(), "k"]
-    print(f"\nOptimal K (max silhouette): {int(best_k)}")
-
-    plot_k_metrics(df_k, save_path=str(figures_dir / "k_metrics.png"))
-
-    # Train final K-Means
-    kmeans = train_kmeans(X, k=int(best_k), n_init=cfg.clustering["n_init"], seed=cfg.seed)
-    cluster_labels = kmeans.predict(X)
-    print(f"K-Means trained with K={int(best_k)}")
-
-    # =========================================================================
-    # Fase 3c: Clustering Evaluation
-    # =========================================================================
-    print("\n===== FASE 3c: EVALUACIÓN DE CLÚSTERES =====")
-    true_labels = df_meta["label"].values
-
-    eval_metrics = evaluate_clustering(X, cluster_labels, true_labels)
-    print(f"  Silhouette:     {eval_metrics['silhouette']:.4f}")
-    print(f"  Davies-Bouldin: {eval_metrics['davies_bouldin']:.4f}")
-    print(f"  ARI:            {eval_metrics['ari']:.4f}")
-    print(f"  NMI:            {eval_metrics['nmi']:.4f}")
-
-    with open(models_dir / "clustering_metrics.json", "w") as f:
-        json.dump(eval_metrics, f, indent=2)
-
-    contingency_df = build_contingency_matrix(
-        true_labels, cluster_labels,
-        save_path=str(models_dir / "contingency_matrix.csv"),
-    )
-    print("\nContingency Matrix:\n", contingency_df)
-
-    cluster_summary = analyze_cluster_representatives(df_meta, cluster_labels, k=len(set(cluster_labels)))
-    print("\nCluster Summary:\n", cluster_summary)
-    cluster_summary.to_csv(models_dir / "cluster_summary.csv", index=False)
-
-    plot_cluster_size_distribution(cluster_labels, k=int(best_k),
-                                   save_path=str(figures_dir / "cluster_sizes.png"))
-    plot_contingency_heatmap(contingency_df,
-                             save_path=str(figures_dir / "contingency_heatmap.png"))
-
-    # =========================================================================
-    # Fase 3d: Visualization (PCA, t-SNE, UMAP)
-    # =========================================================================
-    print("\n===== FASE 3d: VISUALIZACIÓN ESPACIO LATENTE =====")
-    plot_latent_space_pca(X, cluster_labels,
-                          save_path=str(figures_dir / "pca_clusters.png"))
-    print("PCA 2D saved.")
-
-    plot_latent_space_tsne(X, cluster_labels, perplexity=30,
-                           save_path=str(figures_dir / "tsne_clusters.png"))
-    print("t-SNE 2D saved.")
-
-    plot_latent_space_umap(X, cluster_labels,
-                           save_path=str(figures_dir / "umap_clusters.png"))
-    print("UMAP 2D saved.")
-
-    # PCA 3D interactive (only if we can write HTML)
-    try:
-        plot_latent_space_3d(X, cluster_labels,
-                             save_path=str(figures_dir / "pca_3d_clusters.html"))
-        print("PCA 3D interactive saved.")
-    except Exception as e:
-        print(f"PCA 3D skipped ({e})")
-
-    # EDA advanced summary
-    plot_eda_advanced_summary(df_meta, X, cluster_labels,
-                              save_dir=figures_dir)
-    print("EDA advanced summary saved.")
-
-    # =========================================================================
-    # Fase 3e: Export K-Means Model
-    # =========================================================================
-    print("\n===== FASE 3e: EXPORTACIÓN =====")
-    with open(models_dir / "kmeans.pkl", "wb") as f:
-        pickle.dump(kmeans, f)
-    print(f"K-Means model saved to models/kmeans.pkl (K={int(best_k)})")
+    with open(models_dir / "classification_metrics.json", "w") as f:
+        json.dump(all_metrics, f, indent=2)
+    print("Métricas guardadas: classification_metrics.json")
 
     print("\n===== PIPELINE COMPLETADO =====")
-    print(f"Modelos guardados en: {models_dir}")
-    print(f"Figuras guardadas en: {figures_dir}")
 
 
 if __name__ == "__main__":

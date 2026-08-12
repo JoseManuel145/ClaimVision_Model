@@ -15,18 +15,18 @@ augmentation:
   brightness: 0.1
   contrast: 0.1
 
-autoencoder:
-  latent_dim: 128
-  enc_channels: [32, 64, 128, 256]
-  # enc_channels: [16, 32, 64, 128]
-  learning_rate: 0.001
-  epochs: 100
-  early_stop_patience: 10
-
-clustering:
-  k_min: 2
-  k_max: 12
-  n_init: 10
+classification:
+  rf:
+    n_estimators: 200
+    max_depth: null
+    min_samples_split: 5
+    class_weight: balanced
+  svm:
+    C: 1.0
+    kernel: rbf
+    class_weight: balanced
+  cv_folds: 5
+  test_size: 0.2
 
 logging:
   use_tensorboard: false
